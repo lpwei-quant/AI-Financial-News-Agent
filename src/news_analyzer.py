@@ -25,12 +25,10 @@ def _create_client():
     """
     api_key = os.getenv("DEEPSEEK_API_KEY")
 
-    if api_key is None or "请在这里填入" in api_key:
+    if not api_key or "请在这里填入" in api_key:
         print("❌ 错误：请先在 .env 文件中填入 DEEPSEEK_API_KEY")
         print("   去 https://platform.deepseek.com/api_keys 获取")
         return None
-
-    print(f"[DEBUG] DeepSeek 密钥前10位: {api_key[:10]}...")
 
     client = OpenAI(
         api_key=api_key,
@@ -229,7 +227,7 @@ def analyze_single_news(article, client=None, market_data_text=None):
         return structured
 
     except Exception as e:
-        print(f"❌ 分析失败: {type(e).__name__} - {e}")
+        print(f"❌ 分析失败: {type(e).__name__}")
         return None
 
 

@@ -1,176 +1,51 @@
-# AI Financial News Agent
+# 金融新闻筛选与人工复核
 
-> 从零构建的 AI 金融新闻分析 Agent：新闻与行情采集 → 信号打分与去重 → LLM 结构化分析 → 日报生成 → 人工审核与准确率评估。
+同一篇新闻被抓取两次，应该向模型请求几次分析？只登记标题的新闻，能否算作一条“中性”判断？
 
-## 这是什么？
+这个 Python 学习项目把抓取、筛选、模型输出校验和人工审核分开。核心约束是 **同一批次内每个 URL 最多分析一次，并且只有结构完整的模型输出才能进入情绪统计和待审队列**。
 
-每天自动获取全球金融新闻 → AI 智能分析 → 判断市场情绪 → 生成日报和简报 → 保存到本地。
+[离线示例](demo.py) · [筛选和校验代码](src/agent.py) · [回归测试](tests/test_pipeline.py) · [人工审核](review.py)
 
-它不是一个"一次性脚本"，而是一个**真正的 AI Agent**——有观察、有思考、有决策、有行动。
+## 先跑一遍离线示例
 
-## 已实现功能
-
-```
-阶段1: ✅ 自动获取金融新闻（NewsAPI）
-阶段2: ✅ AI 智能分析（DeepSeek，便宜且强）
-阶段3: ✅ 结构化 JSON 输出（程序可读）
-阶段4: ✅ 自动循环运行（定时任务）
-阶段5: ✅ 保存日报（JSON持久化）
-阶段6: ✅ 注入市场行情数据（股票/债券/黄金/原油/美元）
-阶段7: ✅ 真正 Agent 化（筛选→打分→决策→行动）
-阶段8: ✅ 质量评估系统（人工审核+准确率统计）
-```
-
-## Agent 架构
-
-```
-┌──────────────────────────────────────────────────┐
-│                                                  │
-│  👁 OBSERVE   获取新闻 + 市场行情数据               │
-│       │                                          │
-│       ▼                                          │
-│  🧠 THINK     关键词打信号分 → 去重 → 排序          │
-│       │                                          │
-│       ▼                                          │
-│  🎯 DECIDE    高分=深度分析，中分=记录，低分=跳过     │
-│       │                                          │
-│       ▼                                          │
-│  ⚡ ACT       调用 AI → 生成简报 → 保存文件         │
-│       │                                          │
-│       ▼                                          │
-│  💾 MEMORY    每日 JSON 日报 + URL 去重           │
-│       │                                          │
-│       ▼                                          │
-│  📊 REVIEW    人工审核 → 统计正确率                │
-│                                                  │
-└──────────────────────────────────────────────────┘
-```
-
-## 数据流
-
-```
-NewsAPI ────→ news_fetcher.py ──→ 10条新闻（list of dict）
-                                        │
-Yahoo Finance  ──→  market_data.py  ──→ 市场行情（dict）
-                                        │
-                              ┌─────────┴─────────┐
-                              ▼                   ▼
-                         agent.py            DeepSeek API
-                      信号打分+筛选              │
-                              │                │
-                              ▼                ▼
-                         只分析高分新闻  ←──  AI 分析 (JSON)
-                              │
-                              ▼
-                    ┌─────────┴─────────┐
-                    ▼                   ▼
-            data/daily/*.json    data/briefings/*.json
-              (日报存档)            (每日简报)
-                    │
-                    ▼
-            data/review/*.json
-              (质量评估)
-                    │
-              ┌─────┴─────┐
-              ▼           ▼
-          review.py    evaluate.py
-         (人工打分)    (正确率统计)
-```
-
-## 快速开始
-
-### 1. 安装依赖
+在仓库根目录使用 Python 3.10+ 即可。下面两条命令只调用标准库，不读取 `.env`，不联网，不产生模型费用。
 
 ```bash
-pip install -r requirements.txt
+python demo.py
+python -m unittest discover -s tests -v
 ```
 
-### 2. 配置密钥
+示例使用手写的标题和模拟响应，走与在线入口相同的 `process_batch`。在示例中，7 条输入按下表分流。
 
-打开 `.env` 文件，填入你的 API 密钥：
+| 去向 | 条数 | 原因 |
+| --- | ---: | --- |
+| 无效或重复 | 2 | 一条缺 URL，另一条与前文同址 |
+| 跳过或只登记 | 2 | 体育新闻跳过，普通开店消息保留标题 |
+| 模拟分析后拒收 | 1 | 只有摘要，缺少情绪和资产等字段 |
+| 纳入统计并可送审 | 2 | 一条偏多、一条偏空，无法判定单一优势方向 |
 
-```
-NEWS_API_KEY=你的NewsAPI密钥      # https://newsapi.org/
-DEEPSEEK_API_KEY=你的DeepSeek密钥  # https://platform.deepseek.com/
-```
+共尝试 **3 次模拟分析**。只登记的标题和缺字段的输出均不计入分母，因此中性计数为 0。示例检验程序行为，未评估真实新闻的模型准确率。
 
-### 3. 运行 Agent
+## 从一条新闻到一份可复核的记录
+
+1. **采集**　[NewsAPI](src/news_fetcher.py) 每轮请求至多 10 条英文商业头条。[行情模块](src/market_data.py) 用 yfinance 读取股票指数、债券收益率、汇率和商品共 7 个标的。
+2. **筛选**　按 URL 去重。每个匹配的高信号词加 2 分，低信号词减 3 分，指定媒体加 1 分。按单词边界匹配，避免把 `downtown` 误识别为 `Dow`。负分跳过，0–2 分只登记，3–5 分进入常规队列，6 分及以上优先。
+3. **控制调用**　按分数降序，每轮最多调用 5 次[分析函数](src/news_analyzer.py)。失败也占用当轮预算。失败项与超额项若在下一轮重新抓到，可再次处理。底层客户端的网络重试另计。
+4. **校验和留档**　检查摘要、重要性、宏观逻辑、四类市场影响、情绪枚举与资产列表。通过后写入当日日报和待审队列。简报单独保留本轮筛选计数和仅登记的标题。
+5. **人工判断**　标注正确、存疑或错误，未检查的条目不参与[统计](evaluate.py)。正确率分母包含存疑项。统计反映审核者对内容的判断，无法证明市场预测能力。
+
+离线测试还用模拟服务连续执行两轮在线入口，检查拒收项能否再次处理、有效条目能否避免重复请求，以及落盘后是否仍只有两条待审记录。
+
+## 可选的在线运行
+
+运行前在虚拟环境中执行 `python -m pip install -r requirements.txt`，参照 [配置示例](.env.example) 在本地设置 `NEWS_API_KEY` 和 `DEEPSEEK_API_KEY`，请勿提交真实凭据。在线模式会向外部服务请求数据，并把筛选出的新闻及行情上下文发送给 DeepSeek，可能产生费用。
 
 ```bash
-python main.py
+python main.py        # 立即运行，之后每 30 分钟一轮，Ctrl+C 停止
+python review.py      # 停止采集后逐条审核当天记录
+python evaluate.py    # 汇总本地审核记录
 ```
 
-### 4. 审核分析结果
+`data/daily/` 按日追加有效分析，`data/briefings/` 保留当天最近一轮有输出的简报，`data/review/` 存放人工标注。已处理 URL 集合只在当前进程中保留，重启后可能再次请求已分析新闻。精确 URL 匹配无法识别跨站转载，关键词权重未经标注样本调优，结构校验也无法判定事实真伪。
 
-```bash
-python review.py          # 逐条打分
-python evaluate.py        # 看正确率统计
-```
-
-## 我今天学到了什么
-
-| 类别 | 具体内容 |
-|------|----------|
-| **API 思维** | HTTP 请求、JSON、状态码、API Key 鉴权 |
-| **数据流思维** | dict/list 嵌套结构、数据在各模块间如何传递 |
-| **结构化输出** | JSON Schema、Prompt 工程、容错解析 |
-| **自动化思维** | 定时循环、守护进程、Ctrl+C 优雅退出 |
-| **Agent 思维** | Observe→Think→Decide→Act 循环 |
-| **工程思维** | 模块化、日志、异常处理、防御性编程 |
-| **成本意识** | Token 计费、API 速率限制、按需分析 |
-| **质量保障** | 人工审核、正确率统计、持续改进 |
-
-## 为什么这个项目适合 AI Agent 入门？
-
-1. **数据免费**：NewsAPI + yfinance 都不花钱
-2. **AI 便宜**：DeepSeek 分析一条新闻不到 1 分钱
-3. **层层递进**：8 个阶段，每阶段只加一个新概念
-4. **真实运行**：不是玩具代码，是真正能长期跑的 Agent
-5. **可扩展**：加邮件推送、加更多数据源、加回测系统……
-
-## 项目结构
-
-```
-AI-Financial-News-Agent/
-├── main.py                  ← Agent 主循环
-├── review.py                ← 人工审核工具
-├── evaluate.py              ← 准确率统计
-├── .env                     ← API 密钥（别提交 Git）
-├── requirements.txt
-├── src/
-│   ├── news_fetcher.py      ← 阶段1：获取新闻
-│   ├── news_analyzer.py     ← 阶段2-3：AI分析+JSON输出
-│   ├── market_data.py       ← 阶段6：市场行情数据
-│   ├── report_saver.py      ← 阶段5：保存日报
-│   └── agent.py             ← 阶段7-8：Agent核心+审核文件生成
-├── docs/                    ← 学习文档
-│   ├── 01_project_overview.md
-│   ├── 02_what_is_api.md
-│   ├── 03_json_and_python_dict.md
-│   ├── 04_news_pipeline.md
-│   ├── 05_agent_workflow.md
-│   ├── 06_debugging_lessons.md
-│   ├── 07_common_errors.md
-│   ├── 08_engineering_thinking.md
-│   └── 09_next_steps.md
-├── examples/                ← 可运行的短小 Demo
-│   ├── simple_requests_demo.py
-│   ├── json_demo.py
-│   ├── loop_demo.py
-│   └── debug_demo.py
-├── notes/
-│   └── today_learning_notes.md
-└── data/
-    ├── daily/               ← 日报 JSON
-    ├── briefings/           ← 每日简报 JSON
-    └── review/              ← 审核文件 JSON
-```
-
-## 后续怎么扩展
-
-- 📧 把日报发送到邮箱或微信
-- 🌐 用 Playwright 爬更多新闻源
-- 📊 接入图表：每天的情绪走势、资产热度
-- 🔍 语义搜索：查询历史分析
-- 📈 回测：验证 AI 判断的准确率
-- 🗄️ 用 SQLite 替代 JSON 做数据存储
+早期分阶段练习见 [学习笔记](notes/today_learning_notes.md) 和 [流程说明](docs/05_agent_workflow.md)。后续使用 AI 辅助重构、编写测试并整理文档。

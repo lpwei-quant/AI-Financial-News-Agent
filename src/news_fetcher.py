@@ -39,12 +39,8 @@ def fetch_financial_news():
     # 如果找不到这个变量，返回 None
     api_key = os.getenv("NEWS_API_KEY")
 
-    # 【debug print】看看有没有读到密钥
-    # 注意：正式项目里不能打印密钥！这里只是教学用
-    print(f"[DEBUG] 读到的 API 密钥前10位: {api_key[:10]}...")
-
     # 安全检查：如果没有密钥，直接报错并退出
-    if api_key is None or api_key == "请在这里填入你的API密钥":
+    if not api_key or api_key == "请在这里填入你的API密钥":
         print("❌ 错误：请先在 .env 文件中填入你的 NewsAPI 密钥")
         print("   去 https://newsapi.org/ 免费注册获取")
         return []  # 返回空列表
@@ -60,7 +56,6 @@ def fetch_financial_news():
         "category": "business",  # 商业/财经类新闻
         "language": "en",        # 英文新闻（金融新闻英文更全）
         "pageSize": 10,          # 只取10条（免费API有限制）
-        "apiKey": api_key        # 你的密钥
     }
 
     print("[DEBUG] 正在向 NewsAPI 发送请求...")
@@ -68,7 +63,12 @@ def fetch_financial_news():
     # --- 2.3 发送 GET 请求 ---
     # requests.get(网址, 参数) → 向服务器发送请求
     # 返回一个 Response 对象（服务器给你的"回复"）
-    response = requests.get(url, params=params)
+    try:
+        response = requests.get(url, params=params, headers={"X-Api-Key": api_key},
+                                timeout=15, allow_redirects=False)
+    except requests.RequestException as exc:
+        print(f"NewsAPI 请求失败 ({type(exc).__name__})")
+        return []
 
     # 【debug print】看看服务器返回的状态码
     # 200 = 成功, 401 = 密钥错误, 404 = 找不到, 500 = 服务器炸了
@@ -77,14 +77,20 @@ def fetch_financial_news():
     # --- 2.4 检查请求是否成功 ---
     if response.status_code != 200:
         print(f"❌ 请求失败，状态码: {response.status_code}")
-        print(f"   错误信息: {response.text[:200]}")  # 只打印前200字符
         return []
 
     # --- 2.5 解析 JSON ---
     # response.json() 把服务器返回的 JSON 字符串 → Python 的 dict
     # JSON 长什么样？看下面的注释 ↓
 
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError:
+        print("NewsAPI 未返回 JSON")
+        return []
+    if not isinstance(data, dict) or not isinstance(data.get("articles"), list):
+        print("NewsAPI 返回结构有误")
+        return []
 
     # 【debug print】看看整个 data 的"顶层结构"
     # .keys() 返回字典有哪些键，比如 {"status", "totalResults", "articles"}

@@ -5,10 +5,9 @@ AI 金融新闻 Agent - 阶段7
 
 import json
 import os
+import re
 from datetime import datetime
-from src import news_fetcher
-from src import news_analyzer
-from src import market_data
+
 from src import report_saver
 
 
@@ -19,7 +18,7 @@ from src import report_saver
 # 这是 Agent 的"直觉系统"——不需要调用 AI，靠关键词就能快速初筛
 # 为什么要有这个？
 #   1. 节省 API 费用（不用每条都送给 AI 分析）
-#   2. 速度极快（字符串匹配比 API 调用快1000倍）
+#   2. 本地计算，无需网络往返
 #   3. 可以根据自己的关注点定制
 
 HIGH_SIGNAL_KEYWORDS = [
@@ -79,7 +78,7 @@ def _calculate_signal_score(article):
 
     # 把标题和摘要合并成一段文字（统一转小写）
     title = article.get("title", "").lower()
-    description = article.get("description", "").lower()
+    description = (article.get("description") or "").lower()
     text = title + " " + description
 
     score = 0
@@ -87,17 +86,17 @@ def _calculate_signal_score(article):
 
     # 匹配高信号词
     for keyword in HIGH_SIGNAL_KEYWORDS:
-        if keyword in text:
+        if re.search(r"(?<!\w)" + re.escape(keyword) + r"(?!\w)", text):
             score += 2                    # 每个高信号词 +2 分
             matched_keywords.append(keyword)
 
     # 匹配低信号词（扣分）
     for keyword in LOW_SIGNAL_KEYWORDS:
-        if keyword in text:
+        if re.search(r"(?<!\w)" + re.escape(keyword) + r"(?!\w)", text):
             score -= 3                    # 每个低信号词 -3 分
 
     # 来源加分：知名金融媒体更有价值
-    source_name = article.get("source", {}).get("name", "").lower()
+    source_name = (article.get("source", {}).get("name") or "").lower()
     premium_sources = ["bloomberg", "cnbc", "reuters", "wsj", "financial times",
                        "barrons", "investor's business daily"]
     if any(src in source_name for src in premium_sources):
@@ -105,34 +104,6 @@ def _calculate_signal_score(article):
 
     return score, matched_keywords
 
-
-def _is_duplicate(article, analyzed_urls):
-    """
-    检查这条新闻是否已经分析过
-
-    用 URL 作为唯一标识（去重）
-
-    参数:
-        article: 新闻 dict
-        analyzed_urls: 已经分析过的 URL 集合（set）
-
-    返回:
-        True = 重复, False = 新新闻
-    """
-
-    url = article.get("url", "")
-    if not url:
-        return False
-
-    if url in analyzed_urls:
-        return True
-
-    return False
-
-
-# ============================================================
-# 第3步：Agent 决策系统——根据分数决定行动
-# ============================================================
 
 def _decide_action(score):
     """
@@ -155,28 +126,101 @@ def _decide_action(score):
 
 
 # ============================================================
-# 第4步：生成每日简报（Agent 的"输出产品"）
+# 第3步：按预算分流，校验结构化输出
 # ============================================================
+
+def valid_analysis(data):
+    """Validate all fields that flow into reporting and human review."""
+    def present(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    if not isinstance(data, dict) or "raw_text" in data:
+        return False
+    impact, assets = data.get("impact"), data.get("key_assets")
+    return (
+        data.get("sentiment") in ("bullish", "bearish", "neutral")
+        and all(present(data.get(k)) for k in ("summary", "importance", "macro_logic"))
+        and isinstance(impact, dict)
+        and all(present(impact.get(k)) for k in ("stocks", "bonds", "forex", "gold"))
+        and isinstance(assets, list) and all(present(k) for k in assets)
+    )
+
+
+def process_batch(articles, analyze, analyzed_urls=None, max_calls=5):
+    """Use the same screening, budget and validation for live and offline runs.
+
+    analyze(article) returns a dict or None. Only successful calls and titles
+    recorded without inference are remembered between runs in this process.
+    """
+    if not isinstance(max_calls, int) or max_calls < 0:
+        raise ValueError("max_calls must be a non-negative integer")
+    if analyzed_urls is None:
+        analyzed_urls = set()
+    counts = dict(received=len(articles), invalid=0, duplicate=0, skipped=0,
+                  recorded=0, deferred=0, attempted=0, rejected=0, accepted=0)
+    pending, accepted, recorded = [], [], []
+    seen = set(analyzed_urls)
+    for article in articles:
+        if (not isinstance(article, dict)
+                or any(not isinstance(article.get(k), str) or not article[k].strip()
+                       for k in ("url", "title"))):
+            counts["invalid"] += 1
+            continue
+        url = article["url"].strip()
+        if url in seen:
+            counts["duplicate"] += 1
+            continue
+        seen.add(url)
+        source, description = article.get("source"), article.get("description")
+        if not isinstance(source, dict) or not isinstance(source.get("name"), str):
+            source = {}
+        clean = dict(article, url=url, source=source,
+                     description=description if isinstance(description, str) else "")
+        score, keywords = _calculate_signal_score(clean)
+        action, priority = _decide_action(score)
+        pending.append(dict(article=clean, score=score, keywords=keywords,
+                            action=action, priority=priority))
+
+    for item in sorted(pending, key=lambda x: -x["score"]):
+        article = item["article"]
+        if item["action"] == "SKIP":
+            counts["skipped"] += 1
+            continue
+        if item["action"] == "RECORD_ONLY":
+            recorded.append({"title": article["title"], "url": article["url"]})
+            counts["recorded"] += 1
+        elif counts["attempted"] >= max_calls:
+            counts["deferred"] += 1
+            continue
+        else:
+            counts["attempted"] += 1
+            data = analyze(article)
+            if not valid_analysis(data):
+                counts["rejected"] += 1
+                continue
+            accepted.append(dict(item, analysis=data))
+            counts["accepted"] += 1
+        analyzed_urls.add(article["url"])
+    return accepted, recorded, counts
+
 
 def _generate_briefing(all_results, market_data_text=""):
     """
-    把今天的分析结果汇总成一份"每日简报"
+    汇总本轮通过校验的结果
 
     这是 Agent 的最终输出——不只是一堆 JSON，
     而是有逻辑、有层次的总结报告
 
     参数:
-        all_results: 当天所有分析结果列表
+        all_results: 本轮有效分析列表
         market_data_text: 市场行情文本
 
     返回:
         简报 dict
     """
 
-    if not all_results:
-        return {"summary": "今日无重要金融新闻。"}
-
-    # 统计
+    # 非主流程调用也遵守相同的统计口径。
+    all_results = [r for r in all_results if valid_analysis(r.get("analysis"))]
     total = len(all_results)
     bullish_count = 0
     bearish_count = 0
@@ -208,15 +252,19 @@ def _generate_briefing(all_results, market_data_text=""):
                 })
 
     # 去重关键资产
-    unique_assets = list(set(all_key_assets))
+    unique_assets = sorted(set(all_key_assets))
 
     # 判断整体市场情绪
-    if bullish_count > bearish_count and bullish_count > neutral_count:
+    if not total:
+        overall_sentiment = "无有效分析"
+    elif bullish_count > bearish_count and bullish_count > neutral_count:
         overall_sentiment = "偏多 (Bullish)"
     elif bearish_count > bullish_count and bearish_count > neutral_count:
         overall_sentiment = "偏空 (Bearish)"
-    else:
+    elif neutral_count > max(bullish_count, bearish_count):
         overall_sentiment = "中性 (Neutral)"
+    else:
+        overall_sentiment = "无单一占优情绪"
 
     briefing = {
         "date": datetime.now().strftime("%Y-%m-%d"),
@@ -264,17 +312,17 @@ def _print_briefing(briefing):
     """打印每日简报摘要"""
 
     print(f"\n{'='*60}")
-    print(f"📋 每日金融简报 - {briefing['date']}")
+    print(f"📋 本轮金融简报 - {briefing['date']}")
     print(f"{'='*60}")
 
     stats = briefing["statistics"]
-    print(f"\n📊 今日统计:")
+    print(f"\n📊 本轮统计:")
     print(f"   分析新闻数: {stats['total_analyzed']}")
     print(f"   偏多: {stats['bullish']}  偏空: {stats['bearish']}  中性: {stats['neutral']}")
     print(f"   整体情绪: {briefing['overall_sentiment']}")
 
     if briefing["key_assets_today"]:
-        print(f"\n🎯 今日关键资产: {', '.join(briefing['key_assets_today'][:10])}")
+        print(f"\n🎯 本轮关键资产: {', '.join(briefing['key_assets_today'][:10])}")
 
     if briefing["high_priority_news"]:
         print(f"\n⚠️  高优先级新闻 ({len(briefing['high_priority_news'])} 条):")
@@ -289,162 +337,40 @@ def _print_briefing(briefing):
 # ============================================================
 
 def run_agent_cycle(run_number, analyzed_urls=None):
-    """
-    Agent 单次循环：Observe → Think → Decide → Act
-
-    这是整个项目最重要的函数——
-    它把阶段1-6的所有模块串成一个真正的 Agent
-
-    参数:
-        run_number: 第几次运行
-        analyzed_urls: 已分析过的 URL 集合（去重用）
-
-    返回:
-        (results, analyzed_urls, briefing)
-    """
+    """Read remote inputs only at the live entrypoint."""
+    from src import market_data, news_analyzer, news_fetcher
 
     if analyzed_urls is None:
         analyzed_urls = set()
-
-    print("\n" + "=" * 60)
-    print(f"🤖 Agent 运行 #{run_number}")
-    print("=" * 60)
-
-    # =========================================
-    # 👁 Step 1: Observe（观察）
-    # =========================================
-    print("\n👁 [Observe] 获取新闻和市场数据...")
+    print(f"Agent #{run_number}")
     articles = news_fetcher.fetch_financial_news()
-    market_data_result = market_data.fetch_all_market_data()
-    market_text = market_data.format_market_data_for_prompt(market_data_result)
-
     if not articles:
-        print("⚠️  没有获取到新闻。")
         return [], analyzed_urls, None
-
-    print(f"   获取到 {len(articles)} 条新闻")
-
-    # =========================================
-    # 🧠 Step 2: Think（思考/筛选）
-    # =========================================
-    print("\n🧠 [Think] 筛选和打分...")
-
-    scored_articles = []
-    for article in articles:
-        # 去重检查
-        if _is_duplicate(article, analyzed_urls):
-            continue
-
-        score, keywords = _calculate_signal_score(article)
-        action, priority = _decide_action(score)
-
-        scored_articles.append({
-            "article": article,
-            "score": score,
-            "keywords": keywords,
-            "action": action,
-            "priority": priority,
-        })
-
-    # 按优先级排序（分数高的先分析）
-    scored_articles.sort(key=lambda x: x["score"], reverse=True)
-
-    # 统计筛选结果
-    skip_count = sum(1 for s in scored_articles if s["action"] == "SKIP")
-    analyze_count = sum(1 for s in scored_articles if s["action"] != "SKIP")
-    high_count = sum(1 for s in scored_articles if s["action"] == "HIGH_PRIORITY")
-
-    print(f"   筛选结果: {analyze_count} 条值得分析, {skip_count} 条跳过")
-    print(f"   其中高优先级: {high_count} 条")
-
-    # 打印每条新闻的信号分数（调试）
-    for s in scored_articles:
-        title = s["article"].get("title", "")[:50]
-        print(f"   [分数:{s['score']:2d}] [{s['action']:15s}] {title}...")
-
-    # =========================================
-    # 🎯 Step 3: Decide + Act（决策 + 行动）
-    # =========================================
-    print(f"\n🎯 [Decide+Act] 开始分析...")
-
+    market_text = market_data.format_market_data_for_prompt(market_data.fetch_all_market_data())
     client = news_analyzer._create_client()
     if client is None:
-        print("❌ DeepSeek 客户端创建失败。")
         return [], analyzed_urls, None
 
-    results = []
-    analyzed_count = 0
-    max_analyze = 5  # 每轮最多分析5条（控制费用）
-
-    for item in scored_articles:
-        if analyzed_count >= max_analyze:
-            print(f"   达到本轮分析上限 ({max_analyze} 条)，剩余跳过")
-            break
-
-        action = item["action"]
-        article = item["article"]
-        url = article.get("url", "")
-
-        if action == "SKIP":
-            continue
-
-        if action == "RECORD_ONLY":
-            # 只记录，不调用 AI
-            print(f"   📝 仅记录: {article.get('title', '')[:50]}...")
-            results.append({
-                "article": article,
-                "analysis": {"summary": "低信号新闻，未深度分析"},
-                "priority": item["priority"],
-                "score": item["score"],
-            })
-            analyzed_urls.add(url)
-            analyzed_count += 1
-            continue
-
-        # HIGH_PRIORITY 或 ANALYZE：调用 AI 深度分析
-        print(f"   🤖 AI分析 [{item['action']}]: "
-              f"{article.get('title', '')[:50]}...")
-
-        analysis = news_analyzer.analyze_single_news(
-            article,
-            client=client,
-            market_data_text=market_text
+    def analyze(article):
+        return news_analyzer.analyze_single_news(
+            article, client=client, market_data_text=market_text
         )
 
-        results.append({
-            "article": article,
-            "analysis": analysis,
-            "priority": item["priority"],
-            "score": item["score"],
-        })
+    results, recorded, counts = process_batch(articles, analyze, analyzed_urls)
+    print(counts)
+    if not results and not recorded:
+        return [], analyzed_urls, None
 
-        analyzed_urls.add(url)
-        analyzed_count += 1
-
-    print(f"\n   本轮共分析 {analyzed_count} 条新闻")
-
-    # =========================================
-    # 📋 Step 4: 生成简报
-    # =========================================
     briefing = _generate_briefing(results, market_text)
+    briefing["screening"] = counts
+    briefing["recorded_titles"] = recorded
     _save_briefing(briefing)
     _print_briefing(briefing)
-
-    # 也保存原始的日报（阶段5功能保留）
-    report_saver.save_daily_report(
-        [r for r in results if r.get("analysis")],
-        news_count=len(articles)
-    )
-
-    # 阶段8新增：生成待审核文件
-    _generate_review_file(results)
-
+    if results:
+        report_saver.save_daily_report(results, news_count=len(articles))
+        _generate_review_file(results)
     return results, analyzed_urls, briefing
 
-
-# ============================================================
-# 阶段8：生成待审核文件
-# ============================================================
 
 def _generate_review_file(results):
     """
@@ -458,9 +384,7 @@ def _generate_review_file(results):
     """
 
     # 只保留有实际 AI 分析的结果（跳过 RECORD_ONLY）
-    valid_results = [r for r in results
-                     if r.get("analysis") and isinstance(r["analysis"], dict)
-                     and "raw_text" not in r.get("analysis", {})]
+    valid_results = [r for r in results if valid_analysis(r.get("analysis"))]
 
     if not valid_results:
         return
@@ -507,6 +431,7 @@ def _generate_review_file(results):
             "human_note": "",          # 人工备注
             "checked_at": None,        # 检查时间
         }
+        existing_urls.add(url)
         new_items.append(review_item)
 
     if not new_items:
